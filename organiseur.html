@@ -6222,7 +6222,12 @@ async function setupSync(token, passphrase){
   if(ui.modalContext==="settings") renderSettingsModal();
   try{
     const gists = await ghFetch("/gists?per_page=100");
-    const existing = gists.find(g => g.files && g.files[SYNC_FILE]);
+    /* un Gist tout juste supprimé reste quelques minutes dans cette liste : vérifier qu'il existe encore */
+    let existing = null;
+    for(const g of gists.filter(g => g.files && g.files[SYNC_FILE])){
+      try{ await ghFetch(`/gists/${g.id}/commits?per_page=1`); existing = g; break; }
+      catch(e){ if(!/introuvable/.test(e.message)) throw e; }
+    }
     if(existing){
       syncCfg().gistId = existing.id;
       saveLocalOnly();
