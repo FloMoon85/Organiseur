@@ -6117,6 +6117,9 @@ async function ghFetch(path, opts){
     let msg = "erreur GitHub " + res.status;
     if(res.status===401) msg = "jeton GitHub invalide ou expiré";
     else if(res.status===403) msg = "accès refusé par GitHub (droit « gist » manquant ou limite atteinte)";
+    /* GitHub répond 404 (et non 403) quand le jeton n'a pas le droit d'écrire des Gists */
+    else if(res.status===404 && opts.method==="POST") msg = "le jeton GitHub n'a pas le droit de créer des Gists (il faut un jeton « classic » avec la case « gist » cochée)";
+    else if(res.status===404 && opts.method==="PATCH") msg = "sauvegarde en ligne introuvable (Gist supprimé ?) ou jeton sans droit d'écriture sur les Gists";
     else if(res.status===404) msg = "sauvegarde en ligne introuvable (Gist supprimé ?)";
     throw new Error(msg);
   }
