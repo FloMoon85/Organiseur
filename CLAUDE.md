@@ -846,9 +846,25 @@ le téléphone, `localStorage` isolé par appareil).
   lastSyncAt}` (`null` = désactivée). `SYNC_LOCAL_FIELDS` (`tmdbApiKey`, `groqApiKey`, `sync`, `reminderState`, `tabWrap`) ne
   sont jamais envoyés ni écrasés par la version en ligne ; `sync` est aussi retiré de l'export JSON
   et conservé lors d'un import de sauvegarde.
-- Stockage : Gist **privé** créé par l'appli (jeton GitHub classic, droit `gist` seul). L'API Gist
+- Stockage : Gist **secret** créé par l'appli (jeton GitHub classic, droit `gist` seul). L'API Gist
   ne renvoie que 1 Mo par fichier → données découpées en `organiseur.partN.json` (300 000
-  caractères chacun, ~8 morceaux pour ~2,3 Mo) + `organiseur.json` = manifeste `{format:2, parts}`.
+  caractères chacun, ~8 morceaux pour ~2,3 Mo) + `organiseur.json` = manifeste `{format, parts, ...}`.
+- **Chiffrement de bout en bout** (demandé : un Gist « secret » n'est pas privé, il est lisible par
+  quiconque a son lien — documents, mots de passe d'applis, photos y étaient en clair) : manifeste
+  `format:3` = `{enc:"AES-GCM-256", kdf:"PBKDF2-SHA256", iter:250000, salt, iv, gzip}`, morceaux =
+  base64 du chiffré. Texte JSON → gzip (`CompressionStream`, si dispo) → AES-GCM avec clé dérivée du
+  mot de passe (`settings.sync.passphrase`, **local**, jamais envoyé ni exporté). Le sel est réutilisé
+  tant que le mot de passe ne change pas (`syncKeyCache`, évite 250 000 itérations PBKDF2 à chaque
+  envoi) ; l'IV est neuf à chaque envoi. Sans mot de passe, `runSync()` est suspendu (pastille ⚠) :
+  jamais d'envoi en clair. `format:2` (ancien, clair) reste lisible pour la transition, et
+  `remoteEncrypted !== true` force un réenvoi chiffré dans le même `runSync()`. Mauvais mot de passe
+  = échec AES-GCM → message « mot de passe de chiffrement incorrect ». Changer le mot de passe
+  (`setSyncPassphrase`) remet `remoteEncrypted=false` → réécriture avec la nouvelle clé ; l'autre
+  appareil affiche alors l'erreur jusqu'à ce qu'on y saisisse le nouveau. `crypto.subtle` exige un
+  contexte sécurisé (`http://localhost` ou `https`, pas une IP du réseau local). Les anciennes
+  révisions en clair restent dans l'historique du Gist : pour les effacer, supprimer le Gist sur
+  github.com puis réactiver la synchro (l'appli en recrée un, chiffré). Mesuré sur une vraie
+  sauvegarde : 2,73 Mo en clair → 2,26 Mo chiffrés (gzip compense le base64), ~130 ms.
   Les morceaux en trop d'un envoi précédent plus gros sont ignorés. Tout passe par
   `api.github.com` (CORS `*` vérifié, fonctionne en `file://`) ; `raw_url` n'est qu'un repli.
 - Détection : `saveDB()` met `dirty=true` et programme un envoi 4 s plus tard (`scheduleSyncPush`),
@@ -863,3 +879,6 @@ le téléphone, `localStorage` isolé par appareil).
   sinon crée le Gist. L'historique des révisions du Gist sert de filet de sécurité.
 - Testé hors navigateur (Node, faux serveur Gist, deux « appareils ») : création, jeton invalide,
   récupération en morceaux tronqués avec `raw_url` refusé, envoi, conflit, réduction de taille.
+  Chiffrement testé de même (WebCrypto de Node) : mot de passe trop court/incorrect, rien de lisible
+  dans le Gist (données, clé TMDB, jeton, mot de passe), aller-retour, conflit, changement de mot de
+  passe, appareil sans mot de passe suspendu, ancien Gist en clair relu puis réécrit chiffré.

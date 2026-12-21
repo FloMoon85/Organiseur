@@ -5991,6 +5991,13 @@ var SYNC_FILE = "organiseur.json";
    (organiseur.partN.json), "organiseur.json" ne contient que le nombre de morceaux. Des morceaux
    en trop laissés par un envoi précédent plus gros sont simplement ignorés à la lecture. */
 var SYNC_CHUNK = 300000;
+/* Chiffrement de bout en bout : le Gist « secret » reste lisible par quiconque a son lien, donc
+   les données partent chiffrées (AES-GCM 256, clé dérivée du mot de passe par PBKDF2-SHA256),
+   compressées avant chiffrement quand le navigateur le permet. Le mot de passe ne quitte jamais
+   l'appareil (dans settings.sync, champ local). Manifeste format 3 = chiffré, 2 = ancien clair
+   (encore lisible pour la transition, mais tout appareil à jour réécrit aussitôt en chiffré). */
+var SYNC_KDF_ITER = 250000;
+var syncKeyCache = null;
 var SYNC_LOCAL_FIELDS = ["tmdbApiKey", "groqApiKey", "sync", "reminderState", "tabWrap"];
 var syncTimer = null, syncBusy = false, syncPending = false, syncSuppressDirty = false;
 
@@ -6026,12 +6033,65 @@ function syncPayload(){
   SYNC_LOCAL_FIELDS.forEach(k => delete settings[k]);
   return JSON.stringify(Object.assign({}, state, {settings}));
 }
-function syncFiles(){
-  const text = syncPayload();
+function b64FromBytes(u8){
+  let s = "";
+  for(let i=0; i<u8.length; i+=0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i+0x8000));
+  return btoa(s);
+}
+function bytesFromB64(b64){
+  const s = atob(b64);
+  const u8 = new Uint8Array(s.length);
+  for(let i=0; i<s.length; i++) u8[i] = s.charCodeAt(i);
+  return u8;
+}
+async function streamBytes(u8, transform){
+  return new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(transform)).arrayBuffer());
+}
+async function deriveSyncKey(pass, salt, iter){
+  const saltB64 = b64FromBytes(salt);
+  if(syncKeyCache && syncKeyCache.pass===pass && syncKeyCache.saltB64===saltB64 && syncKeyCache.iter===iter) return syncKeyCache.key;
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey({name:"PBKDF2", salt, iterations:iter, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, ["encrypt", "decrypt"]);
+  syncKeyCache = {pass, saltB64, iter, key};
+  return key;
+}
+async function encryptSyncText(text){
+  if(!window.crypto || !crypto.subtle) throw new Error("chiffrement indisponible dans ce navigateur (ouvrir via http://localhost ou https)");
+  const pass = syncCfg().passphrase;
+  /* même sel que la dernière clé dérivée avec ce mot de passe : évite de refaire les 250 000 itérations à chaque envoi */
+  const salt = (syncKeyCache && syncKeyCache.pass===pass && syncKeyCache.iter===SYNC_KDF_ITER) ? bytesFromB64(syncKeyCache.saltB64) : crypto.getRandomValues(new Uint8Array(16));
+  const key = await deriveSyncKey(pass, salt, SYNC_KDF_ITER);
+  let data = new TextEncoder().encode(text);
+  const gzip = typeof CompressionStream!=="undefined";
+  if(gzip) data = await streamBytes(data, new CompressionStream("gzip"));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM", iv}, key, data));
+  return {meta:{enc:"AES-GCM-256", kdf:"PBKDF2-SHA256", iter:SYNC_KDF_ITER, salt:b64FromBytes(salt), iv:b64FromBytes(iv), gzip}, body:b64FromBytes(ct)};
+}
+async function decryptSyncText(manifest, body){
+  const pass = syncCfg().passphrase;
+  if(!pass) throw new Error("mot de passe de chiffrement non défini sur cet appareil");
+  if(!window.crypto || !crypto.subtle) throw new Error("chiffrement indisponible dans ce navigateur (ouvrir via http://localhost ou https)");
+  const key = await deriveSyncKey(pass, bytesFromB64(manifest.salt), manifest.iter);
+  let data;
+  try{
+    data = new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM", iv:bytesFromB64(manifest.iv)}, key, bytesFromB64(body)));
+  }catch(e){
+    throw new Error("mot de passe de chiffrement incorrect (différent de celui de l'autre appareil ?)");
+  }
+  if(manifest.gzip){
+    if(typeof DecompressionStream==="undefined") throw new Error("navigateur trop ancien pour lire cette sauvegarde compressée");
+    data = await streamBytes(data, new DecompressionStream("gzip"));
+  }
+  return new TextDecoder().decode(data);
+}
+async function syncFiles(){
+  const enc = await encryptSyncText(syncPayload());
+  const text = enc.body;
   const files = {};
   let n = 0;
   for(let i=0; i<text.length; i+=SYNC_CHUNK){ n++; files[`organiseur.part${n}.json`] = {content: text.slice(i, i+SYNC_CHUNK)}; }
-  files[SYNC_FILE] = {content: JSON.stringify({format:2, parts:n, savedAt:new Date().toISOString()})};
+  files[SYNC_FILE] = {content: JSON.stringify(Object.assign({format:3, parts:n, savedAt:new Date().toISOString()}, enc.meta))};
   return files;
 }
 function applyRemoteState(data){
@@ -6081,13 +6141,16 @@ async function downloadRemote(){
   const manifest = JSON.parse(await fileText(SYNC_FILE));
   let text = "";
   for(let i=1; i<=manifest.parts; i++) text += await fileText(`organiseur.part${i}.json`);
-  return {data: JSON.parse(text), version: (g.history && g.history[0]) ? g.history[0].version : null};
+  const encrypted = manifest.format >= 3;
+  const json = encrypted ? await decryptSyncText(manifest, text) : text;
+  return {data: JSON.parse(json), encrypted, version: (g.history && g.history[0]) ? g.history[0].version : null};
 }
 
 async function pullAndApply(){
-  const {data, version} = await downloadRemote();
+  const {data, version, encrypted} = await downloadRemote();
   applyRemoteState(data);
   syncCfg().lastVersion = version;
+  syncCfg().remoteEncrypted = encrypted;
   syncCfg().dirty = false;
   saveLocalOnly();
   renderAll();
@@ -6096,8 +6159,10 @@ async function pushAndRecord(){
   syncCfg().dirty = false; /* une modification faite pendant l'envoi le remettra à true */
   saveLocalOnly();
   try{
-    const g = await ghFetch(`/gists/${syncCfg().gistId}`, {method:"PATCH", body: JSON.stringify({files: syncFiles()})});
+    const files = await syncFiles();
+    const g = await ghFetch(`/gists/${syncCfg().gistId}`, {method:"PATCH", body: JSON.stringify({files})});
     syncCfg().lastVersion = (g.history && g.history[0]) ? g.history[0].version : null;
+    syncCfg().remoteEncrypted = true;
   }catch(e){
     syncCfg().dirty = true;
     saveLocalOnly();
@@ -6110,6 +6175,7 @@ async function runSync(){
   if(!syncReady()) return;
   if(syncBusy){ syncPending = true; return; }
   clearTimeout(syncTimer); syncTimer = null;
+  if(!syncCfg().passphrase){ setSyncStatus("error", "Mot de passe de chiffrement à définir (Réglages → Général)"); return; }
   if(navigator.onLine===false){ setSyncStatus("error", "Hors ligne — synchro au retour du réseau"); return; }
   syncBusy = true;
   try{
@@ -6125,6 +6191,7 @@ async function runSync(){
     }else if(cfg.dirty){
       await pushAndRecord();
     }
+    if(syncCfg().remoteEncrypted !== true) await pushAndRecord();
     syncCfg().lastSyncAt = new Date().toISOString();
     saveLocalOnly();
     setSyncStatus("ok", "Synchronisé à " + syncTimeLabel());
@@ -6143,10 +6210,13 @@ function scheduleSyncPush(){
   syncTimer = setTimeout(runSync, 4000);
 }
 
-async function setupSync(token){
+async function setupSync(token, passphrase){
   token = (token||"").trim();
+  passphrase = passphrase || "";
   if(!token){ window.alert("Collez d'abord votre jeton GitHub (il commence par ghp_)."); return; }
-  state.settings.sync = {token, gistId:null, lastVersion:null, dirty:false, lastSyncAt:null};
+  if(passphrase.length < 8){ window.alert("Choisissez un mot de passe de chiffrement d'au moins 8 caractères (le même sur chaque appareil)."); return; }
+  syncKeyCache = null;
+  state.settings.sync = {token, passphrase, gistId:null, lastVersion:null, dirty:false, lastSyncAt:null, remoteEncrypted:false};
   saveLocalOnly();
   setSyncStatus("busy", "Connexion à GitHub…");
   if(ui.modalContext==="settings") renderSettingsModal();
@@ -6159,19 +6229,22 @@ async function setupSync(token){
       const useRemote = window.confirm("Une sauvegarde de l'organiseur existe déjà en ligne (modifiée le " + new Date(existing.updated_at).toLocaleString("fr-FR") + ").\n\nOK : la RÉCUPÉRER sur cet appareil (remplace les données actuelles d'ici).\nAnnuler : ENVOYER les données de cet appareil à la place.");
       if(useRemote){
         await pullAndApply();
+        if(!syncCfg().remoteEncrypted) await pushAndRecord();
       }else if(window.confirm("Confirmer : les données de cet appareil vont remplacer la version en ligne (l'ancienne reste dans l'historique du Gist).")){
         await pushAndRecord();
       }else{
         await pullAndApply();
+        if(!syncCfg().remoteEncrypted) await pushAndRecord();
       }
     }else{
       const g = await ghFetch("/gists", {method:"POST", body: JSON.stringify({
         description: "Organiseur — sauvegarde synchronisée (ne pas modifier à la main)",
         public: false,
-        files: syncFiles()
+        files: await syncFiles()
       })});
       syncCfg().gistId = g.id;
       syncCfg().lastVersion = (g.history && g.history[0]) ? g.history[0].version : null;
+      syncCfg().remoteEncrypted = true;
     }
     syncCfg().dirty = false;
     syncCfg().lastSyncAt = new Date().toISOString();
@@ -6186,15 +6259,29 @@ async function setupSync(token){
   }
   if(ui.modalContext==="settings" && qs("#settings-content")) renderSettingsModal();
 }
+function setSyncPassphrase(pass){
+  pass = pass || "";
+  if(pass.length < 8){ window.alert("Le mot de passe de chiffrement doit faire au moins 8 caractères."); return; }
+  const cfg = syncCfg();
+  /* changement de mot de passe : la copie en ligne est réécrite avec la nouvelle clé au prochain passage */
+  if(cfg.passphrase && cfg.passphrase !== pass) cfg.remoteEncrypted = false;
+  cfg.passphrase = pass;
+  syncKeyCache = null;
+  saveLocalOnly();
+  if(ui.modalContext==="settings" && qs("#settings-content")) renderSettingsModal();
+  runSync();
+}
 function disableSync(){
   clearTimeout(syncTimer); syncTimer = null;
+  syncKeyCache = null;
   state.settings.sync = null;
   saveLocalOnly();
   ui.syncStatus = null;
   renderSyncStatus();
 }
 function renderSettingsSyncBlock(){
-  const intro = `<p class="muted-note">Les données sont enregistrées dans un Gist <em>privé</em> de votre compte GitHub. Envoi automatique quelques secondes après chaque modification, récupération à l'ouverture de la page. Le jeton et les clés TMDB/Groq restent propres à chaque appareil. Si les deux appareils ont été modifiés entre deux synchros, l'appli demande quelle version garder ; les versions précédentes restent dans l'historique du Gist.</p>`;
+  const passNote = `Le même mot de passe de chiffrement doit être saisi sur chaque appareil ; il ne quitte jamais l'appareil. Oublié, la copie en ligne devient illisible (les données de vos appareils restent intactes : il suffit alors de choisir un nouveau mot de passe partout).`;
+  const intro = `<p class="muted-note">Les données sont enregistrées <strong>chiffrées</strong> dans un Gist secret de votre compte GitHub (un Gist secret reste lisible par toute personne qui en a le lien, d'où le chiffrement). Envoi automatique quelques secondes après chaque modification, récupération à l'ouverture de la page. Le jeton et les clés TMDB/Groq restent propres à chaque appareil. Si les deux appareils ont été modifiés entre deux synchros, l'appli demande quelle version garder ; les versions précédentes restent dans l'historique du Gist.</p>`;
   if(syncEnabled()){
     const s = ui.syncStatus || {text:"Synchro activée"};
     return `<div class="form-row"><label>Synchronisation entre appareils (GitHub)</label>
@@ -6202,13 +6289,21 @@ function renderSettingsSyncBlock(){
       <div class="small-btn-row">
         <button class="btn btn-small" data-action="sync-now">🔄 Synchroniser maintenant</button>
         <button class="btn btn-small btn-ghost" data-action="sync-disable">Désactiver sur cet appareil</button>
-      </div>${intro}</div>`;
+      </div>
+      <div class="form-inline" style="margin-top:8px;">
+        <input type="password" id="settings-sync-pass" placeholder="${syncCfg().passphrase ? "Changer le mot de passe de chiffrement" : "Mot de passe de chiffrement (8 caractères min.)"}" autocomplete="new-password">
+        <button class="btn btn-small" data-action="sync-set-pass">Enregistrer</button>
+      </div>
+      <p class="muted-note">${syncCfg().passphrase ? "🔐 Chiffrement actif sur cet appareil." : "⚠ Aucun mot de passe de chiffrement : la synchronisation est suspendue tant qu'il n'est pas défini."} ${passNote}</p>
+      ${intro}</div>`;
   }
   return `<div class="form-row"><label>Synchronisation entre appareils (GitHub)</label>
     <div class="form-inline">
       <input type="password" id="settings-sync-token" placeholder="Jeton GitHub (ghp_…), droit « gist » uniquement" autocomplete="off">
+      <input type="password" id="settings-sync-pass" placeholder="Mot de passe de chiffrement (8 caractères min.)" autocomplete="new-password">
       <button class="btn btn-small" data-action="sync-enable">Activer</button>
-    </div>${intro}</div>`;
+    </div>
+    <p class="muted-note">${passNote}</p>${intro}</div>`;
 }
 
 document.addEventListener("visibilitychange", () => {
@@ -6549,7 +6644,8 @@ document.addEventListener("click", e => {
     case "settings-city-search": doCitySearch(); break;
     case "settings-city-pick": pickCity(btn.dataset.lat, btn.dataset.lon, btn.dataset.name); break;
     case "settings-export-db": exportDatabase(); break;
-    case "sync-enable": setupSync(qs("#settings-sync-token")?.value); break;
+    case "sync-enable": setupSync(qs("#settings-sync-token")?.value, qs("#settings-sync-pass")?.value); break;
+    case "sync-set-pass": setSyncPassphrase(qs("#settings-sync-pass")?.value); break;
     case "sync-now": if(syncReady()) runSync(); else if(ui.syncStatus) setSyncStatus(ui.syncStatus.kind, ui.syncStatus.text); break;
     case "sync-disable":
       if(window.confirm("Désactiver la synchronisation sur cet appareil ? Les données restent ici et en ligne.")){ disableSync(); renderSettingsModal(); }
