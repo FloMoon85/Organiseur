@@ -1,0 +1,8 @@
+# Tout ignorer par défaut : seules les sources de la page sont versionnées.
+# Données personnelles (sauvegardes JSON, habits_seed.json, photos, listes, tablatures) : PC uniquement.
+/*
+!/.gitignore
+!/.gitattributes
+!/organiseur.html
+!/CLAUDE.md
+!/Ouvrir organiseur.bat
