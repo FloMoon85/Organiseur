@@ -6222,26 +6222,36 @@ async function setupSync(token, passphrase){
   if(ui.modalContext==="settings") renderSettingsModal();
   try{
     const gists = await ghFetch("/gists?per_page=100");
-    /* un Gist tout juste supprimé reste quelques minutes dans cette liste : vérifier qu'il existe encore */
+    /* un Gist tout juste supprimé reste quelques minutes dans cette liste (et peut même répondre
+       encore à certaines requêtes) : du plus récent au plus ancien, on passe au suivant s'il s'avère
+       introuvable, et on n'en crée un nouveau que si aucun n'est utilisable */
+    const candidates = gists.filter(g => g.files && g.files[SYNC_FILE]).sort((a, b) => (b.updated_at||"").localeCompare(a.updated_at||""));
     let existing = null;
-    for(const g of gists.filter(g => g.files && g.files[SYNC_FILE])){
-      try{ await ghFetch(`/gists/${g.id}/commits?per_page=1`); existing = g; break; }
-      catch(e){ if(!/introuvable/.test(e.message)) throw e; }
-    }
-    if(existing){
-      syncCfg().gistId = existing.id;
-      saveLocalOnly();
-      const useRemote = window.confirm("Une sauvegarde de l'organiseur existe déjà en ligne (modifiée le " + new Date(existing.updated_at).toLocaleString("fr-FR") + ").\n\nOK : la RÉCUPÉRER sur cet appareil (remplace les données actuelles d'ici).\nAnnuler : ENVOYER les données de cet appareil à la place.");
-      if(useRemote){
-        await pullAndApply();
-        if(!syncCfg().remoteEncrypted) await pushAndRecord();
-      }else if(window.confirm("Confirmer : les données de cet appareil vont remplacer la version en ligne (l'ancienne reste dans l'historique du Gist).")){
-        await pushAndRecord();
-      }else{
-        await pullAndApply();
-        if(!syncCfg().remoteEncrypted) await pushAndRecord();
+    for(const cand of candidates){
+      try{ await ghFetch(`/gists/${cand.id}/commits?per_page=1`); }
+      catch(e){ if(!/introuvable/.test(e.message)) throw e; continue; }
+      existing = cand;
+      try{
+        syncCfg().gistId = existing.id;
+        saveLocalOnly();
+        const useRemote = window.confirm("Une sauvegarde de l'organiseur existe déjà en ligne (modifiée le " + new Date(existing.updated_at).toLocaleString("fr-FR") + ").\n\nOK : la RÉCUPÉRER sur cet appareil (remplace les données actuelles d'ici).\nAnnuler : ENVOYER les données de cet appareil à la place.");
+        if(useRemote){
+          await pullAndApply();
+          if(!syncCfg().remoteEncrypted) await pushAndRecord();
+        }else if(window.confirm("Confirmer : les données de cet appareil vont remplacer la version en ligne (l'ancienne reste dans l'historique du Gist).")){
+          await pushAndRecord();
+        }else{
+          await pullAndApply();
+          if(!syncCfg().remoteEncrypted) await pushAndRecord();
+        }
+        break;
+      }catch(e){
+        if(!/introuvable/.test(e.message)) throw e;
+        existing = null;
+        syncCfg().gistId = null;
       }
-    }else{
+    }
+    if(!existing){
       const g = await ghFetch("/gists", {method:"POST", body: JSON.stringify({
         description: "Organiseur — sauvegarde synchronisée (ne pas modifier à la main)",
         public: false,
